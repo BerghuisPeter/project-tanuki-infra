@@ -25,8 +25,11 @@ This repository manages Google Cloud Platform (GCP) resources for the Tanuki mic
   - `tanuki-{env}-assets`: Public assets bucket with CORS and `force_destroy` enabled on `dev` only.
   - Remote state backend buckets: `tanuki-{env}-tfstate`.
 - **Identity & Access Management (IAM)**:
-  - `tanuki-cloudrun-runtime`: Runtime service account assumed by all Cloud Run services.
+  - `tanuki-cloudrun-runtime`: Runtime service account assumed by all Cloud Run services except the enrichment worker. Its CI/CD roles (`run.developer`, `artifactregistry.writer`) are legacy; see the TODO in `iam.tf`.
+  - `enrichment-worker`: Dedicated identity for the enrichment worker. Secret access is granted per secret (never project-wide) and the service is not publicly invokable; only the Pub/Sub invoker SA may call it.
+  - `tanuki-deployer`: CI/CD identity for app repos (push images, deploy revisions). Holds no runtime permissions.
   - `terraform-mgmt`: Automation service account for Terraform provisioning.
+  - Rule: never grant `roles/iam.serviceAccountTokenCreator` or `roles/secretmanager.secretAccessor` at project level to a runtime SA. Scope them to the specific service account or secret.
 - **Networking & DNS (Cloud DNS)**:
   - Zone: `project-tanuki-zone` (`project-tanuki.net.`), exclusively hosted in the `prod` project (`tanuki-prod-489811`).
   - Cross-project DNS references: `dev` subdomains point to `ghs.googlehosted.com.`.

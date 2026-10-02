@@ -35,6 +35,13 @@ locals {
   goshuin_internal_url    = "https://${local.goshuin_service_name}-${data.google_project.current.number}.${var.region}.run.app"
   enrichment_worker_email = google_service_account.enrichment_worker.email
 
+  # Single source of truth for the worker's secrets: injected as env vars below and
+  # used in iam.tf to grant the worker access to exactly these secrets (and no others).
+  enrichment_worker_secret_env = [
+    { name = "GOOGLE_MAPS_API_KEY", secret = "google_maps_api_key", version = "latest" },
+    { name = "GEMINI_API_KEY", secret = "gemini_api_key", version = "latest" }
+  ]
+
   common_back_env = [
     { name = "SPRING_PROFILES_ACTIVE", value = var.environment },
     { name = "SPRING_DATASOURCE_USERNAME", value = var.db_username },
@@ -136,18 +143,20 @@ module "enrichment_worker" {
   region          = var.region
   image           = "${var.gar_location}-docker.pkg.dev/${var.project_id}/${var.gar_repository}/enrichment-worker:latest"
   service_account = google_service_account.enrichment_worker.email
+  # Only Pub/Sub (google_cloud_run_v2_service_iam_member.enrichment_invoker) may call this.
+  allow_unauthenticated = false
   # Revision creation validates secret access, so the roles must exist first.
-  depends_on = [google_project_iam_member.enrichment_worker_roles]
+  depends_on = [
+    google_project_iam_member.enrichment_worker_roles,
+    google_secret_manager_secret_iam_member.enrichment_worker_secrets,
+  ]
   env_vars = [
     { name = "ENVIRONMENT", value = var.environment },
     { name = "GCP_PROJECT_ID", value = var.project_id },
     { name = "GOSHUIN_SERVICE_URL", value = local.goshuin_internal_url },
     { name = "GOSHUIN_AUTH_ENABLED", value = "true" }
   ]
-  secret_env_vars = [
-    { name = "GOOGLE_MAPS_API_KEY", secret = "google_maps_api_key", version = "latest" },
-    { name = "GEMINI_API_KEY", secret = "gemini_api_key", version = "latest" }
-  ]
+  secret_env_vars = local.enrichment_worker_secret_env
 }
 
 module "tile_server" {
