@@ -1,3 +1,7 @@
+data "google_project" "current" {
+  project_id = var.project_id
+}
+
 # Common environment variables
 locals {
   # Dynamically construct the CORS allowed origins
@@ -20,6 +24,16 @@ locals {
   socket_domain  = "${local.service_domain_suffix}socket.${local.base_domain}"
   goshuin_domain = "${local.service_domain_suffix}goshuin.${local.base_domain}"
   tiles_domain   = "${local.service_domain_suffix}tiles.${local.base_domain}"
+
+  # Internal service-to-service auth (enrichment worker -> goshuin-service).
+  # This single value is both the worker's request URL / OIDC token audience
+  # (GOSHUIN_SERVICE_URL) and goshuin-service's INTERNAL_AUTH_AUDIENCE. They must
+  # match character for character, so it is defined exactly once and has no trailing slash.
+  # We use the deterministic run.app URL rather than module.goshuin_service.service_url:
+  # the latter would make goshuin-service's env depend on its own uri (dependency cycle).
+  goshuin_service_name    = "tanuki-back-goshuin-service"
+  goshuin_internal_url    = "https://${local.goshuin_service_name}-${data.google_project.current.number}.${var.region}.run.app"
+  enrichment_worker_email = google_service_account.enrichment_worker.email
 
   common_back_env = [
     { name = "SPRING_PROFILES_ACTIVE", value = var.environment },
@@ -102,14 +116,16 @@ module "profile_service" {
 
 module "goshuin_service" {
   source          = "./modules/cloud_run"
-  service_name    = "tanuki-back-goshuin-service"
+  service_name    = local.goshuin_service_name
   region          = var.region
   image           = "${var.gar_location}-docker.pkg.dev/${var.project_id}/${var.gar_repository}/goshuin-service:latest"
   service_account = google_service_account.cloudrun_runtime.email
   domain_name     = local.goshuin_domain
   env_vars = concat(local.common_back_env, [
     { name = "GCP_STORAGE_BUCKET_NAME", value = var.app_storage_bucket_name },
-    { name = "ENRICHMENT_TOPIC_NAME", value = google_pubsub_topic.enrichment_requests.name }
+    { name = "ENRICHMENT_TOPIC_NAME", value = google_pubsub_topic.enrichment_requests.name },
+    { name = "INTERNAL_AUTH_AUDIENCE", value = local.goshuin_internal_url },
+    { name = "INTERNAL_AUTH_ALLOWED_EMAIL", value = local.enrichment_worker_email }
   ])
   secret_env_vars = local.common_secret_env
 }
@@ -119,10 +135,14 @@ module "enrichment_worker" {
   service_name    = "tanuki-enrichment-worker"
   region          = var.region
   image           = "${var.gar_location}-docker.pkg.dev/${var.project_id}/${var.gar_repository}/enrichment-worker:latest"
-  service_account = google_service_account.cloudrun_runtime.email
+  service_account = google_service_account.enrichment_worker.email
+  # Revision creation validates secret access, so the roles must exist first.
+  depends_on = [google_project_iam_member.enrichment_worker_roles]
   env_vars = [
     { name = "ENVIRONMENT", value = var.environment },
-    { name = "GCP_PROJECT_ID", value = var.project_id }
+    { name = "GCP_PROJECT_ID", value = var.project_id },
+    { name = "GOSHUIN_SERVICE_URL", value = local.goshuin_internal_url },
+    { name = "GOSHUIN_AUTH_ENABLED", value = "true" }
   ]
   secret_env_vars = [
     { name = "GOOGLE_MAPS_API_KEY", secret = "google_maps_api_key", version = "latest" },

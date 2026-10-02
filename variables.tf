@@ -13,6 +13,13 @@ variable "environment" {
   description = "Deployment environment (e.g., dev, prod)"
   type        = string
   default     = "dev"
+
+  # Drives SPRING_PROFILES_ACTIVE. The "local" profile disables the internal
+  # service-to-service auth check on goshuin-service, so it must never be deployed.
+  validation {
+    condition     = contains(["dev", "prod"], var.environment)
+    error_message = "environment must be \"dev\" or \"prod\"."
+  }
 }
 
 variable "gar_location" {

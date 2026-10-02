@@ -44,7 +44,40 @@ resource "google_service_account_iam_member" "runtime_act_as_self" {
   member             = "serviceAccount:${google_service_account.cloudrun_runtime.email}"
 }
 
-# The Terraform Management Service Account is usually created once manually 
+# Dedicated identity for the enrichment worker. goshuin-service only accepts
+# internal calls whose OIDC token is issued for this service account's email.
+# The worker fetches that token from the metadata server, so no token-creator
+# role or run.invoker binding is needed.
+resource "google_service_account" "enrichment_worker" {
+  account_id   = "enrichment-worker"
+  display_name = "Tanuki Enrichment Worker"
+}
+
+# The runtime SA is what CI/CD deploys with (it holds roles/run.developer), so it
+# must be allowed to act as the worker SA when creating revisions. Granted on the
+# worker SA only, not project-wide.
+resource "google_service_account_iam_member" "runtime_act_as_enrichment_worker" {
+  service_account_id = google_service_account.enrichment_worker.name
+  role               = "roles/iam.serviceAccountUser"
+  member             = "serviceAccount:${google_service_account.cloudrun_runtime.email}"
+}
+
+locals {
+  enrichment_worker_roles = [
+    "roles/logging.logWriter",
+    "roles/monitoring.metricWriter",
+    "roles/secretmanager.secretAccessor", # google_maps_api_key, gemini_api_key
+  ]
+}
+
+resource "google_project_iam_member" "enrichment_worker_roles" {
+  for_each = toset(local.enrichment_worker_roles)
+  project  = var.project_id
+  role     = each.value
+  member   = "serviceAccount:${google_service_account.enrichment_worker.email}"
+}
+
+# The Terraform Management Service Account is usually created once manually
 # to 'bootstrap' the project, but we can also define it here to manage its 
 # permissions and ensure it exists.
 
