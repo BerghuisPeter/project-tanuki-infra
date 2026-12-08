@@ -40,9 +40,17 @@ locals {
   # (INTERNAL_AUTH_AUDIENCE, step 2) must be given exactly the same string. It is taken from the
   # resource's uri, never typed in: Cloud Run services have two URL forms (this "-<hash>-an.a.run.app"
   # one and "-<project number>.<region>.run.app"), and only this one is what the provider reports.
-  # No trailing slash. profile-service cannot reference its own uri (dependency cycle), so step 2
-  # reads it back through a data source and asserts it equals this value.
+  # No trailing slash. profile-service cannot reference its own uri (dependency cycle), so it reads
+  # the same value back through data.google_cloud_run_v2_service.profile_current below, and the
+  # check "profile_audience_matches_callers" warns if the two ever differ.
   profile_service_audience = module.profile_service.service_url
+
+  # What profile-service enforces on /internal/**. The enrichment worker is deliberately absent:
+  # it only calls goshuin-service. Comma-separated, no spaces.
+  profile_internal_allowed_emails = join(",", [
+    google_service_account.auth_service.email,
+    google_service_account.goshuin_service.email,
+  ])
 
   # Single source of truth for the worker's secrets: injected as env vars below and
   # used in iam.tf to grant the worker access to exactly these secrets (and no others).
@@ -122,6 +130,25 @@ module "auth_service" {
   secret_env_vars = local.common_secret_env
 }
 
+# profile-service's own URL, read back from Cloud Run. Referencing module.profile_service here would
+# make its env depend on its own uri (dependency cycle), so this looks the service up by its literal
+# name. It needs the service to exist, which is true for dev and prod; a brand-new environment
+# must create profile-service once before this step.
+data "google_cloud_run_v2_service" "profile_current" {
+  name     = "tanuki-back-profile-service"
+  location = var.region
+  project  = var.project_id
+}
+
+# The audience callers request tokens for and the one profile-service enforces must be the same
+# string byte for byte. A check only warns, so also compare the two values in the plan output.
+check "profile_audience_matches_callers" {
+  assert {
+    condition     = data.google_cloud_run_v2_service.profile_current.uri == local.profile_service_audience
+    error_message = "profile-service's INTERNAL_AUTH_AUDIENCE does not match the PROFILE_SERVICE_AUDIENCE sent by auth-service and goshuin-service; callers would get 401."
+  }
+}
+
 module "profile_service" {
   source          = "./modules/cloud_run"
   service_name    = "tanuki-back-profile-service"
@@ -130,7 +157,12 @@ module "profile_service" {
   service_account = google_service_account.cloudrun_runtime.email
   domain_name     = local.profile_domain
   env_vars = concat(local.common_back_env, [
-    { name = "GCP_STORAGE_BUCKET_NAME", value = var.app_storage_bucket_name }
+    { name = "GCP_STORAGE_BUCKET_NAME", value = var.app_storage_bucket_name },
+    # With enabled=true the service refuses to start if the audience or emails are empty,
+    # so these three are always set together.
+    { name = "INTERNAL_AUTH_ENABLED", value = "true" },
+    { name = "INTERNAL_AUTH_AUDIENCE", value = data.google_cloud_run_v2_service.profile_current.uri },
+    { name = "INTERNAL_AUTH_ALLOWED_EMAIL", value = local.profile_internal_allowed_emails }
   ])
   secret_env_vars = concat(local.common_secret_env, [
     { name = "GCP_STORAGE_CREDENTIALS_JSON", secret = "GCP_STORAGE_CREDENTIALS_JSON", version = "latest" }
