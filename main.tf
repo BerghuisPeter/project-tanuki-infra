@@ -35,6 +35,15 @@ locals {
   goshuin_internal_url    = "https://${local.goshuin_service_name}-${data.google_project.current.number}.${var.region}.run.app"
   enrichment_worker_email = google_service_account.enrichment_worker.email
 
+  # Internal service-to-service auth (auth-service / goshuin-service -> profile-service).
+  # The callers mint an OIDC token for their own service account with this audience; profile-service
+  # (INTERNAL_AUTH_AUDIENCE, step 2) must be given exactly the same string. It is taken from the
+  # resource's uri, never typed in: Cloud Run services have two URL forms (this "-<hash>-an.a.run.app"
+  # one and "-<project number>.<region>.run.app"), and only this one is what the provider reports.
+  # No trailing slash. profile-service cannot reference its own uri (dependency cycle), so step 2
+  # reads it back through a data source and asserts it equals this value.
+  profile_service_audience = module.profile_service.service_url
+
   # Single source of truth for the worker's secrets: injected as env vars below and
   # used in iam.tf to grant the worker access to exactly these secrets (and no others).
   enrichment_worker_secret_env = [
@@ -96,12 +105,19 @@ module "auth_service" {
   service_name    = "tanuki-back-auth-service"
   region          = var.region
   image           = "${var.gar_location}-docker.pkg.dev/${var.project_id}/${var.gar_repository}/auth-service:latest"
-  service_account = google_service_account.cloudrun_runtime.email
+  service_account = google_service_account.auth_service.email
   domain_name     = local.auth_domain
+  # Revision creation validates secret access, so the bindings must exist first.
+  depends_on = [
+    google_project_iam_member.service_runtime_roles,
+    google_secret_manager_secret_iam_member.service_runtime_secrets,
+  ]
   env_vars = concat(local.common_back_env, [
     { name = "GOOGLE_CLIENT_ID", value = var.google_client_id },
     { name = "GOOGLE_REDIRECT_URI", value = var.google_redirect_uri },
-    { name = "FRONT_URL", value = var.front_url }
+    { name = "FRONT_URL", value = var.front_url },
+    { name = "PROFILE_AUTH_ENABLED", value = "true" },
+    { name = "PROFILE_SERVICE_AUDIENCE", value = local.profile_service_audience }
   ])
   secret_env_vars = local.common_secret_env
 }
@@ -126,13 +142,20 @@ module "goshuin_service" {
   service_name    = local.goshuin_service_name
   region          = var.region
   image           = "${var.gar_location}-docker.pkg.dev/${var.project_id}/${var.gar_repository}/goshuin-service:latest"
-  service_account = google_service_account.cloudrun_runtime.email
+  service_account = google_service_account.goshuin_service.email
   domain_name     = local.goshuin_domain
+  # Revision creation validates secret access, so the bindings must exist first.
+  depends_on = [
+    google_project_iam_member.service_runtime_roles,
+    google_secret_manager_secret_iam_member.service_runtime_secrets,
+  ]
   env_vars = concat(local.common_back_env, [
     { name = "GCP_STORAGE_BUCKET_NAME", value = var.app_storage_bucket_name },
     { name = "ENRICHMENT_TOPIC_NAME", value = google_pubsub_topic.enrichment_requests.name },
     { name = "INTERNAL_AUTH_AUDIENCE", value = local.goshuin_internal_url },
-    { name = "INTERNAL_AUTH_ALLOWED_EMAIL", value = local.enrichment_worker_email }
+    { name = "INTERNAL_AUTH_ALLOWED_EMAIL", value = local.enrichment_worker_email },
+    { name = "PROFILE_AUTH_ENABLED", value = "true" },
+    { name = "PROFILE_SERVICE_AUDIENCE", value = local.profile_service_audience }
   ])
   secret_env_vars = local.common_secret_env
 }

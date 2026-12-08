@@ -44,3 +44,10 @@ resource "google_pubsub_topic_iam_member" "publisher" {
   role   = "roles/pubsub.publisher"
   member = "serviceAccount:${google_service_account.cloudrun_runtime.email}"
 }
+
+# goshuin-service publishes the enrichment requests under its own account.
+resource "google_pubsub_topic_iam_member" "goshuin_publisher" {
+  topic  = google_pubsub_topic.enrichment_requests.name
+  role   = "roles/pubsub.publisher"
+  member = "serviceAccount:${google_service_account.goshuin_service.email}"
+}
