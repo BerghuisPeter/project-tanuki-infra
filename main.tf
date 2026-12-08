@@ -1,3 +1,7 @@
+data "google_project" "current" {
+  project_id = var.project_id
+}
+
 # Common environment variables
 locals {
   # Dynamically construct the CORS allowed origins
@@ -20,6 +24,32 @@ locals {
   socket_domain  = "${local.service_domain_suffix}socket.${local.base_domain}"
   goshuin_domain = "${local.service_domain_suffix}goshuin.${local.base_domain}"
   tiles_domain   = "${local.service_domain_suffix}tiles.${local.base_domain}"
+
+  # Internal service-to-service auth (enrichment worker -> goshuin-service).
+  # This single value is both the worker's request URL / OIDC token audience
+  # (GOSHUIN_SERVICE_URL) and goshuin-service's INTERNAL_AUTH_AUDIENCE. They must
+  # match character for character, so it is defined exactly once and has no trailing slash.
+  # We use the deterministic run.app URL rather than module.goshuin_service.service_url:
+  # the latter would make goshuin-service's env depend on its own uri (dependency cycle).
+  goshuin_service_name    = "tanuki-back-goshuin-service"
+  goshuin_internal_url    = "https://${local.goshuin_service_name}-${data.google_project.current.number}.${var.region}.run.app"
+  enrichment_worker_email = google_service_account.enrichment_worker.email
+
+  # Internal service-to-service auth (auth-service / goshuin-service -> profile-service).
+  # The callers mint an OIDC token for their own service account with this audience; profile-service
+  # (INTERNAL_AUTH_AUDIENCE, step 2) must be given exactly the same string. It is taken from the
+  # resource's uri, never typed in: Cloud Run services have two URL forms (this "-<hash>-an.a.run.app"
+  # one and "-<project number>.<region>.run.app"), and only this one is what the provider reports.
+  # No trailing slash. profile-service cannot reference its own uri (dependency cycle), so step 2
+  # reads it back through a data source and asserts it equals this value.
+  profile_service_audience = module.profile_service.service_url
+
+  # Single source of truth for the worker's secrets: injected as env vars below and
+  # used in iam.tf to grant the worker access to exactly these secrets (and no others).
+  enrichment_worker_secret_env = [
+    { name = "GOOGLE_MAPS_API_KEY", secret = "google_maps_api_key", version = "latest" },
+    { name = "GEMINI_API_KEY", secret = "gemini_api_key", version = "latest" }
+  ]
 
   common_back_env = [
     { name = "SPRING_PROFILES_ACTIVE", value = var.environment },
@@ -75,12 +105,19 @@ module "auth_service" {
   service_name    = "tanuki-back-auth-service"
   region          = var.region
   image           = "${var.gar_location}-docker.pkg.dev/${var.project_id}/${var.gar_repository}/auth-service:latest"
-  service_account = google_service_account.cloudrun_runtime.email
+  service_account = google_service_account.auth_service.email
   domain_name     = local.auth_domain
+  # Revision creation validates secret access, so the bindings must exist first.
+  depends_on = [
+    google_project_iam_member.service_runtime_roles,
+    google_secret_manager_secret_iam_member.service_runtime_secrets,
+  ]
   env_vars = concat(local.common_back_env, [
     { name = "GOOGLE_CLIENT_ID", value = var.google_client_id },
     { name = "GOOGLE_REDIRECT_URI", value = var.google_redirect_uri },
-    { name = "FRONT_URL", value = var.front_url }
+    { name = "FRONT_URL", value = var.front_url },
+    { name = "PROFILE_AUTH_ENABLED", value = "true" },
+    { name = "PROFILE_SERVICE_AUDIENCE", value = local.profile_service_audience }
   ])
   secret_env_vars = local.common_secret_env
 }
@@ -102,15 +139,47 @@ module "profile_service" {
 
 module "goshuin_service" {
   source          = "./modules/cloud_run"
-  service_name    = "tanuki-back-goshuin-service"
+  service_name    = local.goshuin_service_name
   region          = var.region
   image           = "${var.gar_location}-docker.pkg.dev/${var.project_id}/${var.gar_repository}/goshuin-service:latest"
-  service_account = google_service_account.cloudrun_runtime.email
+  service_account = google_service_account.goshuin_service.email
   domain_name     = local.goshuin_domain
+  # Revision creation validates secret access, so the bindings must exist first.
+  depends_on = [
+    google_project_iam_member.service_runtime_roles,
+    google_secret_manager_secret_iam_member.service_runtime_secrets,
+  ]
   env_vars = concat(local.common_back_env, [
-    { name = "GCP_STORAGE_BUCKET_NAME", value = var.app_storage_bucket_name }
+    { name = "GCP_STORAGE_BUCKET_NAME", value = var.app_storage_bucket_name },
+    { name = "ENRICHMENT_TOPIC_NAME", value = google_pubsub_topic.enrichment_requests.name },
+    { name = "INTERNAL_AUTH_AUDIENCE", value = local.goshuin_internal_url },
+    { name = "INTERNAL_AUTH_ALLOWED_EMAIL", value = local.enrichment_worker_email },
+    { name = "PROFILE_AUTH_ENABLED", value = "true" },
+    { name = "PROFILE_SERVICE_AUDIENCE", value = local.profile_service_audience }
   ])
   secret_env_vars = local.common_secret_env
+}
+
+module "enrichment_worker" {
+  source          = "./modules/cloud_run"
+  service_name    = "tanuki-enrichment-worker"
+  region          = var.region
+  image           = "${var.gar_location}-docker.pkg.dev/${var.project_id}/${var.gar_repository}/enrichment-worker:latest"
+  service_account = google_service_account.enrichment_worker.email
+  # Only Pub/Sub (google_cloud_run_v2_service_iam_member.enrichment_invoker) may call this.
+  allow_unauthenticated = false
+  # Revision creation validates secret access, so the roles must exist first.
+  depends_on = [
+    google_project_iam_member.enrichment_worker_roles,
+    google_secret_manager_secret_iam_member.enrichment_worker_secrets,
+  ]
+  env_vars = [
+    { name = "ENVIRONMENT", value = var.environment },
+    { name = "GCP_PROJECT_ID", value = var.project_id },
+    { name = "GOSHUIN_SERVICE_URL", value = local.goshuin_internal_url },
+    { name = "GOSHUIN_AUTH_ENABLED", value = "true" }
+  ]
+  secret_env_vars = local.enrichment_worker_secret_env
 }
 
 module "tile_server" {
@@ -126,7 +195,7 @@ module "liquibase_migration" {
   source          = "./modules/cloud_run_job"
   job_name        = "liquibase-migration-${var.environment}"
   region          = var.region
-  image           = "${var.gar_location}-docker.pkg.dev/${var.project_id}/${var.gar_repository}/auth-service:latest"
+  image           = "${var.gar_location}-docker.pkg.dev/${var.project_id}/${var.gar_repository}/liquibase-migration:latest"
   service_account = google_service_account.cloudrun_runtime.email
   env_vars = [
     { name = "LIQUIBASE_COMMAND_USERNAME", value = var.db_username }

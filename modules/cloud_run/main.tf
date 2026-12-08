@@ -51,6 +51,12 @@ variable "container_args" {
   default     = null
 }
 
+variable "allow_unauthenticated" {
+  description = "Grant roles/run.invoker to allUsers. Set to false for services that must only be called by specific identities (e.g. Pub/Sub push, internal workers)."
+  type        = bool
+  default     = true
+}
+
 resource "google_cloud_run_v2_service" "default" {
   name     = var.service_name
   location = var.region
@@ -85,14 +91,31 @@ resource "google_cloud_run_v2_service" "default" {
       }
     }
   }
+  # noinspection HCLUnknownDeclaration
+  lifecycle {
+    ignore_changes = [
+      client,
+      client_version,
+      template[0].labels,
+      template[0].containers[0].image,
+    ]
+  }
 }
 
 # Allow public access to the service
 resource "google_cloud_run_v2_service_iam_member" "public_access" {
+  count    = var.allow_unauthenticated ? 1 : 0
   name     = google_cloud_run_v2_service.default.name
   location = google_cloud_run_v2_service.default.location
   role     = "roles/run.invoker"
   member   = "allUsers"
+}
+
+# Adding `count` changes the address; without this the existing binding would be
+# destroyed and recreated, briefly un-publishing every service.
+moved {
+  from = google_cloud_run_v2_service_iam_member.public_access
+  to   = google_cloud_run_v2_service_iam_member.public_access[0]
 }
 
 # Domain mapping (optional)
@@ -112,6 +135,18 @@ resource "google_cloud_run_domain_mapping" "default" {
 
 output "service_url" {
   value = google_cloud_run_v2_service.default.uri
+}
+
+output "service_name" {
+  value = google_cloud_run_v2_service.default.name
+}
+
+output "location" {
+  value = google_cloud_run_v2_service.default.location
+}
+
+output "project" {
+  value = google_cloud_run_v2_service.default.project
 }
 
 output "domain_mapping_status" {
